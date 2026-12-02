@@ -54,7 +54,10 @@ module.exports = async function authRoutes(fastify) {
 
     // Test addresses skip the throttle: they cost nothing to "send", and a 60s cooldown between QA
     // runs is exactly the friction the fixed code exists to remove.
-    const blocked = isTestEmail(email) ? null : otpThrottle.check(email);
+    // Stored, not per-process: on Workers each isolate starts empty (lib/smsThrottle.js).
+    const blocked = isTestEmail(email)
+      ? null
+      : await otpThrottle.checkStored(fastify.mongo.db, email);
     if (blocked) {
       return reply.code(429).header('Retry-After', blocked.retryAfter).send({
         error:
@@ -77,7 +80,7 @@ module.exports = async function authRoutes(fastify) {
     }
 
     // Only a send that went out counts against the limit.
-    if (!isTestEmail(email)) otpThrottle.record(email);
+    if (!isTestEmail(email)) await otpThrottle.recordStored(fastify.mongo.db, email);
     return reply.send({ status: 'OTP_SENT' });
   });
 

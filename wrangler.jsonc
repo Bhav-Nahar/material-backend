@@ -1,0 +1,39 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "texture-house-backend",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-29",
+  // nodejs_compat: the libs use node:crypto (HMAC, AES-GCM, randomInt) and Buffer, unchanged.
+  // It also fills process.env from the vars and secrets below, which is how the libs read config.
+  "compatibility_flags": ["nodejs_compat"],
+
+  // The Mongo collections, as one document table. See lib/d1Collections.js and migrations/.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "texture-house-backend",
+      "database_id": "2167fbe2-52a6-4808-bad8-731ea763d4b5",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Per-IP cap, as @fastify/rate-limit did in index.js: 60 requests a minute.
+  "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 60, "period": 60 } }],
+
+  // Guest-wishlist and SMS-counter cleanup (worker.mjs `scheduled`), 03:30 IST.
+  "triggers": { "crons": ["0 22 * * *"] },
+
+  // Not secret. Secrets (Shopify, MSG91, Razorpay, OTP_PROOF_SECRET, CUSTOMER_PASSWORD_KEY) are set
+  // with `wrangler secret put`, never here.
+  "vars": {
+    "NODE_ENV": "production",
+    "SHOPIFY_API_VERSION": "2024-10",
+    "CORS_ORIGINS": "https://texture-house-frontend.bhav-nahar.workers.dev,http://localhost:3000",
+    // workers.dev is on the Public Suffix List, so the frontend and this API on two workers.dev
+    // subdomains are CROSS-site: a Lax cookie would be dropped silently (see routes/auth.js).
+    // Back to "lax" once both sit under the shop's own domain.
+    "COOKIE_SAMESITE": "none"
+  },
+
+  "observability": { "enabled": true }
+}
