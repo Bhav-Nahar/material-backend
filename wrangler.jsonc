@@ -28,12 +28,17 @@
   "vars": {
     "NODE_ENV": "production",
     "SHOPIFY_API_VERSION": "2024-10",
-    "CORS_ORIGINS": "https://texture-house-frontend.bhav-nahar.workers.dev,http://localhost:3000",
+    "CORS_ORIGINS": "https://texturehouse.in,https://www.texturehouse.in,https://texture-house-frontend.bhav-nahar.workers.dev,http://localhost:3000",
     // workers.dev is on the Public Suffix List, so the frontend and this API on two workers.dev
     // subdomains are CROSS-site: a Lax cookie would be dropped silently (see routes/auth.js).
     // Back to "lax" once both sit under the shop's own domain.
     "COOKIE_SAMESITE": "none"
   },
+
+  // api.texturehouse.in, created and kept by deploys (DNS record and certificate included).
+  // workers.dev stays on as the test address.
+  "routes": [{ "pattern": "api.texturehouse.in", "custom_domain": true }],
+  "workers_dev": true,
 
   "observability": { "enabled": true }
 }
