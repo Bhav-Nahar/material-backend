@@ -6,3 +6,8 @@ node_modules/
 !.env.example
 *.log
 .DS_Store
+
+# Stray secrets file from an older project (not this backend's config). Never commit it.
+/env
+.wrangler/
+.dev.vars*
