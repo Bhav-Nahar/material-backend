@@ -96,3 +96,16 @@ test('a failed mint throws and does not poison the next attempt', async () => {
   await assert.rejects(() => getAdminToken(), /Could not get a Shopify Admin token \(401\)/);
   assert.equal(await getAdminToken(), 'shpca_ok', 'retry works after a failure');
 });
+
+test('a fixed SHOPIFY_ADMIN_TOKEN is used as-is and nothing is minted', async () => {
+  stubFetch(() => jsonRes({ access_token: 'shpca_minted', expires_in: 86399 }));
+  process.env.SHOPIFY_ADMIN_TOKEN = 'shpat_fixed';
+  try {
+    const { getAdminToken } = freshModule();
+    assert.equal(await getAdminToken(), 'shpat_fixed');
+    assert.equal(await getAdminToken({ force: true }), 'shpat_fixed');
+    assert.equal(calls.length, 0);
+  } finally {
+    delete process.env.SHOPIFY_ADMIN_TOKEN;
+  }
+});

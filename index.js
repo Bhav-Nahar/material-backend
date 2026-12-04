@@ -74,10 +74,8 @@ fastify.register(require('./routes/payment'), { prefix: '/api/payment' });
 // Fail at boot, not on the first customer's login attempt.
 const REQUIRED_ENV = [
   'SHOPIFY_STORE_DOMAIN',
-  // Admin API tokens are minted per-day from these via client_credentials — see
-  // lib/adminToken.js. There is no long-lived SHOPIFY_ADMIN_TOKEN to configure.
-  'SHOPIFY_CLIENT_ID',
-  'SHOPIFY_CLIENT_SECRET',
+  // Admin access is checked separately below: a fixed SHOPIFY_ADMIN_TOKEN, or the
+  // SHOPIFY_CLIENT_ID/SECRET pair that mints one daily (lib/adminToken.js).
   'SHOPIFY_STOREFRONT_TOKEN',
   // MSG91_AUTH_KEY / MSG91_TEMPLATE_ID: not required while login is email OTP (routes/auth-sms.js).
   // RESEND_API_KEY: not listed either -- without it, local dev logs the code instead of emailing it,
@@ -89,6 +87,9 @@ const REQUIRED_ENV = [
 
 const start = async () => {
   const missing = REQUIRED_ENV.filter((k) => !process.env[k]);
+  if (!process.env.SHOPIFY_ADMIN_TOKEN && !(process.env.SHOPIFY_CLIENT_ID && process.env.SHOPIFY_CLIENT_SECRET)) {
+    missing.push('SHOPIFY_ADMIN_TOKEN (or SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET)');
+  }
   if (missing.length) {
     console.error(`Missing required env: ${missing.join(', ')}\nSee .env.example`);
     process.exit(1);

@@ -26,8 +26,6 @@ import emailOtp from './lib/emailOtp.js';
 
 const REQUIRED_ENV = [
   'SHOPIFY_STORE_DOMAIN',
-  'SHOPIFY_CLIENT_ID',
-  'SHOPIFY_CLIENT_SECRET',
   'SHOPIFY_STOREFRONT_TOKEN',
   // Login is email OTP (lib/emailOtp.js). In production a missing Resend key means nobody can log
   // in, so here it is required rather than a warning. MSG91 is not, while routes/auth-sms.js is off.
@@ -210,6 +208,10 @@ function boot(env) {
         new Promise((r) => setTimeout(() => r('unreachable: timed out after 3s'), 3000)),
       ]);
       const missing = REQUIRED_ENV.filter((k) => !env[k]);
+      // Admin access: a fixed shpat_ token, or the pair that mints one (lib/adminToken.js).
+      if (!env.SHOPIFY_ADMIN_TOKEN && !(env.SHOPIFY_CLIENT_ID && env.SHOPIFY_CLIENT_SECRET)) {
+        missing.push('SHOPIFY_ADMIN_TOKEN (or SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET)');
+      }
       return {
         status: store === 'ok' && !missing.length ? 'ok' : 'degraded',
         store,
