@@ -63,3 +63,30 @@ test('smsThrottle enforces cooldown then a daily cap', () => {
   // ...and the window rolls forward rather than locking the number out forever.
   assert.equal(smsThrottle.check(phone, t0 + 24 * 60 * 60 * 1000 + 1), null, 'next day allowed');
 });
+
+// /register retries the session after creating the account -- see withRetries in routes/auth.js.
+const { withRetries } = require('../routes/auth');
+const noSleep = async () => {};
+
+test('withRetries returns as soon as an attempt succeeds', async () => {
+  let calls = 0;
+  const out = await withRetries(async () => {
+    calls++;
+    if (calls < 2) throw new Error('Unidentified customer');
+    return 'token';
+  }, [1, 1], noSleep);
+  assert.equal(out, 'token');
+  assert.equal(calls, 2);
+});
+
+test('withRetries gives up after the last delay and rethrows', async () => {
+  let calls = 0;
+  await assert.rejects(
+    withRetries(async () => {
+      calls++;
+      throw new Error('still failing');
+    }, [1, 1], noSleep),
+    /still failing/,
+  );
+  assert.equal(calls, 3);
+});
