@@ -5,6 +5,7 @@ const razorpay = require('../lib/razorpay');
 const { PAYMENT_MODES, advanceFor, balanceFor } = require('../lib/paymentModes');
 const { unloadingCharge, DELIVERY_OPTIONS } = require('../lib/deliveryCharges');
 const attribution = require('../lib/attribution');
+const checkoutDraft = require('../lib/checkoutDraft');
 
 /**
  * Checkout: create a Razorpay order, then turn a verified payment into a Shopify order.
@@ -24,15 +25,6 @@ const attribution = require('../lib/attribution');
  * The advance percentage lives here, on the server. The browser sends a MODE, never a number: a
  * client that could name its own advance could pay ₹1 against a ₹50,000 order.
  */
-const DRAFT_CREATE = `
-  mutation createDraft($input: DraftOrderInput!) {
-    draftOrderCreate(input: $input) {
-      draftOrder { id }
-      userErrors { field message }
-    }
-  }
-`;
-
 const CART_FOR_CHECKOUT = `
   query cart($id: ID!) @inContext(country: IN) {
     cart(id: $id) {
@@ -79,10 +71,53 @@ const cartWeightKg = (cart) =>
     }, 0) * 100,
   ) / 100;
 
+// The customer's saved addresses as MailingAddressInput, read with THEIR OWN token through the
+// Storefront API. The Admin API used to do this, but on this plan the Admin app is not approved for
+// protected customer data: a query touching an address's name or phone fails whole, the .catch
+// swallowed it, and every order went to Shopify with no address. The Storefront API scopes the
+// read to the signed-in customer, so it is both allowed and the safer read.
+const CUSTOMER_ADDRESSES = `
+  query customerAddresses($token: String!) {
+    customer(customerAccessToken: $token) {
+      addresses(first: 50) {
+        nodes { id firstName lastName company address1 address2 city provinceCode countryCodeV2 zip phone }
+      }
+    }
+  }
+`;
+
+async function loadAddresses(token, addressId, billingAddressId) {
+  const data = await storefrontGraphql(CUSTOMER_ADDRESSES, { token }).catch(() => null);
+  const byKey = new Map(
+    (data?.customer?.addresses?.nodes || []).map((a) => [addressMeta.addressKey(a.id), a]),
+  );
+  // provinceCode and countryCode, not names: MailingAddressInput on this API version only accepts
+  // the codes, and a state NAME in provinceCode is a userError raised after the money has moved.
+  const asInput = (a) =>
+    a && {
+      firstName: a.firstName || '',
+      lastName: a.lastName || '',
+      company: a.company || '',
+      address1: a.address1 || '',
+      address2: a.address2 || '',
+      city: a.city || '',
+      zip: a.zip || '',
+      phone: a.phone || '',
+      provinceCode: a.provinceCode || null,
+      countryCode: a.countryCodeV2 || 'IN',
+    };
+  const shipTo = asInput(byKey.get(addressMeta.addressKey(addressId)));
+  // No billing address chosen means it is the delivery one.
+  const billTo = asInput(byKey.get(addressMeta.addressKey(billingAddressId || addressId))) || shipTo;
+  return { shipTo, billTo };
+}
+
 module.exports = async function paymentRoutes(fastify) {
   fastify.addHook('preHandler', fastify.requireCustomer);
 
   const orders = () => fastify.mongo.db.collection('orders');
+  // One row per (customer, cart): the open checkout draft, so reopening Razorpay reuses it.
+  const checkoutDrafts = () => fastify.mongo.db.collection('checkoutDrafts');
 
   // POST /api/payment/razorpay/order  { cartId, addressId }
   fastify.post('/razorpay/order', async (request, reply) => {
@@ -153,12 +188,86 @@ module.exports = async function paymentRoutes(fastify) {
     }
     if (amountPaise < 100) return reply.code(400).send({ error: 'Advance amount is too low' });
 
-    const rzp = await razorpay.createOrder({
-      amountPaise,
-      // Razorpay caps receipt at 40 chars. The cart id's numeric tail is unique and short.
-      receipt: `mat_${String(cartId).split('/').pop().slice(0, 30)}`,
-      notes: { customerId: request.customer.id, cartId },
-    });
+    // The saved addresses are read alongside the Razorpay order rather than after it: they are only
+    // needed for the draft below, and serial calls are seconds the customer waits for the modal.
+    const [rzp, addresses] = await Promise.all([
+      razorpay.createOrder({
+        amountPaise,
+        // Razorpay caps receipt at 40 chars. The cart id's numeric tail is unique and short.
+        receipt: `mat_${String(cartId).split('/').pop().slice(0, 30)}`,
+        notes: { customerId: request.customer.id, cartId },
+      }),
+      loadAddresses(bearer(request), addressId, billingAddressId),
+    ]);
+
+    const record = {
+      razorpayOrderId: rzp.id,
+      customerId: request.customer.id,
+      cartId,
+      addressId,
+      // Null means "same as delivery".
+      billingAddressId: billingAddressId || null,
+      paymentMode,
+      deliveryOption,
+      // Priced now, billed now, and read again at completion so the order carries the same
+      // figure the customer paid rather than a re-quote against an address edited since.
+      unloading: { amount: unloading.amount, basis: unloading.basis },
+      invoiceEmail: invoiceEmail || null,
+      contactPhone: /^[6-9]\d{9}$/.test(String(contactPhone || '')) ? String(contactPhone) : null,
+      gstin: cleanGstin || null,
+      company: company || null,
+      attribution: attribution.sanitise(utms),
+      // `amount` is what this payment must be worth; `orderTotal` is what the order is worth.
+      // They are equal on a full payment and differ on a ppcod one, and conflating them is how
+      // a 25% advance gets verified against a 100% expectation.
+      amount: rupees,
+      orderTotal,
+      balanceDue: paymentMode === 'ppcod' ? balanceFor(orderTotal) : 0,
+      currency: 'INR',
+      status: 'PENDING',
+    };
+
+    // The Shopify draft, from the moment the customer starts paying (lib/checkoutDraft.js): somebody
+    // who closes the Razorpay window is left in Orders -> Drafts, tagged awaiting-payment, for a
+    // follow-up. Opening the window again on the same cart UPDATES that draft rather than adding a
+    // second one. Best-effort: a draft Shopify refuses must never stop a customer paying --
+    // completion creates one from scratch exactly as it did before this existed.
+    let draftOrderId = null;
+    try {
+      const pointer = { customerId: request.customer.id, cartId };
+      const previous = await checkoutDrafts().findOne(pointer).catch(() => null);
+      const input = checkoutDraft.buildDraftInput({
+        customerId: request.customer.id,
+        cart,
+        record,
+        access,
+        ...addresses,
+        stage: 'open',
+      });
+      let saved = await checkoutDraft.saveDraft(adminGraphql, input, previous?.draftOrderId);
+      // An address Shopify dislikes is no reason to lose the abandoned-checkout record.
+      if (saved.userErrors.length && (addresses.shipTo || addresses.billTo)) {
+        saved = await checkoutDraft.saveDraft(adminGraphql, {
+          ...input,
+          shippingAddress: undefined,
+          billingAddress: undefined,
+        });
+      }
+      if (saved.id) {
+        draftOrderId = saved.id;
+        await checkoutDrafts().updateOne(
+          pointer,
+          { $set: { ...pointer, draftOrderId, razorpayOrderId: rzp.id, updatedAt: new Date() } },
+          { upsert: true },
+        );
+        // The customer tag is what Shopify Flow / Shopify Email can act on. Removed on payment.
+        await checkoutDraft.tagCustomer(adminGraphql, request.customer.id);
+      } else {
+        request.log.error({ userErrors: saved.userErrors }, 'checkout draft not created');
+      }
+    } catch (err) {
+      request.log.error({ err: err.message }, 'checkout draft not created');
+    }
 
     // Recorded BEFORE the customer pays, so a payment that arrives without a matching record is
     // visible as an anomaly rather than silently accepted.
@@ -166,34 +275,7 @@ module.exports = async function paymentRoutes(fastify) {
       .updateOne(
         { razorpayOrderId: rzp.id },
         {
-          $set: {
-            razorpayOrderId: rzp.id,
-            customerId: request.customer.id,
-            cartId,
-            addressId,
-            // Null means "same as delivery". Stored rather than resolved now, because the addresses
-            // are only read at completion time and one lookup is enough.
-            billingAddressId: billingAddressId || null,
-            paymentMode,
-            deliveryOption,
-            // Priced now, billed now, and read again at completion so the order carries the same
-            // figure the customer paid rather than a re-quote against an address edited since.
-            unloading: { amount: unloading.amount, basis: unloading.basis },
-            invoiceEmail: invoiceEmail || null,
-            contactPhone: /^[6-9]\d{9}$/.test(String(contactPhone || '')) ? String(contactPhone) : null,
-            gstin: cleanGstin || null,
-            company: company || null,
-            attribution: attribution.sanitise(utms),
-            // `amount` is what this payment must be worth; `orderTotal` is what the order is worth.
-            // They are equal on a full payment and differ on a ppcod one, and conflating them is how
-            // a 25% advance gets verified against a 100% expectation.
-            amount: rupees,
-            orderTotal,
-            balanceDue: paymentMode === 'ppcod' ? balanceFor(orderTotal) : 0,
-            currency: 'INR',
-            status: 'PENDING',
-            updatedAt: new Date(),
-          },
+          $set: { ...record, draftOrderId, updatedAt: new Date() },
           $setOnInsert: { createdAt: new Date() },
         },
         { upsert: true },
@@ -281,167 +363,57 @@ module.exports = async function paymentRoutes(fastify) {
     const meta = await addressMeta.loadMany(fastify.mongo.db, request.customer.id);
     const access = meta.get(addressMeta.addressKey(pending.addressId)) || {};
 
-    // The postal addresses themselves, read from the customer record rather than trusted from the
-    // browser. Until now the draft carried neither, so every order arrived with the floor and lift
-    // attributes but nowhere to deliver them to.
-    const addressData = await adminGraphql(
-      // provinceCode and countryCodeV2, not province and country: MailingAddressInput on this API
-      // version only accepts the codes, and a state NAME in provinceCode is a userError raised after
-      // the money has moved.
-      `query customerAddresses($id: ID!) {
-         customer(id: $id) {
-           addresses {
-             id firstName lastName company address1 address2 city provinceCode countryCodeV2 zip phone
-           }
-         }
-       }`,
-      { id: request.customer.id },
-    ).catch(() => null);
+    // The postal addresses, read from the customer's own record rather than trusted from the browser.
+    const { shipTo, billTo } = await loadAddresses(bearer(request), pending.addressId, pending.billingAddressId);
 
-    const byKey = new Map(
-      (addressData?.customer?.addresses || []).map((a) => [addressMeta.addressKey(a.id), a]),
-    );
-    const asInput = (a) =>
-      a && {
-        firstName: a.firstName || '',
-        lastName: a.lastName || '',
-        company: a.company || '',
-        address1: a.address1 || '',
-        address2: a.address2 || '',
-        city: a.city || '',
-        zip: a.zip || '',
-        phone: a.phone || '',
-        provinceCode: a.provinceCode || null,
-        countryCode: a.countryCodeV2 || 'IN',
-      };
-    const shipTo = asInput(byKey.get(addressMeta.addressKey(pending.addressId)));
-    // No billing address chosen means it is the delivery one.
-    const billTo =
-      asInput(byKey.get(addressMeta.addressKey(pending.billingAddressId || pending.addressId))) ||
-      shipTo;
+    // Built from the VERIFIED cart, and written over the draft made when the window opened (if
+    // there is one): anything edited on that draft in the admin since is replaced, not trusted.
+    const draftInput = checkoutDraft.buildDraftInput({
+      customerId: request.customer.id,
+      cart,
+      record: pending,
+      access,
+      shipTo,
+      billTo,
+      stage: 'paid',
+      razorpayPaymentId,
+    });
+    const openDraftId = pending.draftOrderId || null;
 
-    // What the coupon took off the goods, in rupees, per Shopify's own arithmetic.
-    const discountAmount =
-      Math.round((Number(cart.cost?.subtotalAmount?.amount ?? 0) - goodsNow) * 100) / 100;
-
-    const draftInput = {
-      purchasingEntity: { customerId: request.customer.id },
-      // No price overrides: Shopify prices the variants itself, so the order total is derived
-      // from the catalogue rather than from anything that travelled through the browser.
-      lineItems: cart.lines.nodes.map((line) => ({
-        variantId: line.merchandise.id,
-        quantity: line.quantity,
-        customAttributes: (line.attributes || []).map(({ key, value }) => ({ key, value })),
-      })),
-      // The draft reprices every line from the catalogue, so the coupon Shopify already honoured on
-      // the cart has to be re-applied here as the rupee difference it made -- with `value: 0` the
-      // order totalled MORE than Razorpay collected and coupon orders never reconciled. The amount
-      // is Shopify's own subtotal-minus-total on the cart this order is built from, and the total
-      // check above guarantees that cart is still the one that was paid for.
-      ...(cart.discountCodes?.[0]?.applicable && discountAmount > 0
-        ? {
-            appliedDiscount: {
-              title: cart.discountCodes[0].code,
-              value: discountAmount,
-              valueType: 'FIXED_AMOUNT',
-            },
-          }
-        : {}),
-      // The delivery attributes the warehouse needs, on the order itself — a picker reading the
-      // slip should not have to look anywhere else to know it is four floors and no lift.
-      customAttributes: [
-        { key: 'Razorpay payment', value: String(razorpayPaymentId) },
-        // Which service was bought. Ground and doorstep are two different jobs for the crew, and
-        // until this line existed the choice never left the browser.
-        { key: 'Unloading', value: pending.deliveryOption === 'doorstep' ? 'Doorstep' : 'Ground floor' },
-        // The charge, in words, next to the shipping line that carries it. If Shopify ever rejects
-        // that line this attribute is the only remaining record of money already collected.
-        ...(pending.unloading?.amount
-          ? [{ key: 'Unloading charge', value: `INR ${pending.unloading.amount} (${pending.unloading.basis})` }]
-          : []),
-        // A doorstep order we could not price is a phone call before dispatch, not a free carry.
-        ...(pending.deliveryOption === 'doorstep' && !pending.unloading?.amount
-          ? [{ key: 'Unloading charge', value: 'To be confirmed before dispatch' }]
-          : []),
-        ...(pending.gstin
-          ? [
-              { key: 'GSTIN', value: pending.gstin },
-              ...(pending.company ? [{ key: 'Company', value: pending.company }] : []),
-            ]
-          : []),
-        ...(pending.invoiceEmail ? [{ key: 'Invoice email', value: pending.invoiceEmail }] : []),
-        // The number the driver actually calls -- not always the address's or the account's.
-        ...(pending.contactPhone ? [{ key: 'Delivery contact', value: pending.contactPhone }] : []),
-        // utm_source / utm_medium / utm_campaign and friends, under their own names. This is what
-        // makes "which campaign paid for this revenue?" answerable from the Shopify order itself --
-        // until now the only attribution anywhere was a tag written once at signup.
-        ...attribution.asOrderAttributes(pending.attribution),
-        // The two numbers the delivery crew needs, in rupees, on the order itself: what has already
-        // been paid, and what they must collect at the door.
-        ...(pending.paymentMode === 'ppcod'
-          ? [
-              { key: 'Advance paid', value: `INR ${pending.amount}` },
-              { key: 'Balance due on delivery', value: `INR ${pending.balanceDue}` },
-            ]
-          : []),
-        access.floor !== null && access.floor !== undefined
-          ? { key: 'Floor', value: String(access.floor) }
-          : null,
-        typeof access.liftAvailable === 'boolean'
-          ? { key: 'Lift available', value: access.liftAvailable ? 'Yes' : 'No' }
-          : null,
-        access.propertyType ? { key: 'Property type', value: access.propertyType } : null,
-      ].filter(Boolean),
-      ...(shipTo ? { shippingAddress: shipTo } : {}),
-      ...(billTo ? { billingAddress: billTo } : {}),
-      // The carry as a priced line, so the Shopify order total equals what Razorpay actually took.
-      // Without it the order was short by the unloading charge and the books never balanced.
-      ...(pending.unloading?.amount
-        ? {
-            shippingLine: {
-              title: `Unloading — ${pending.unloading.basis}`,
-              price: String(pending.unloading.amount),
-            },
-          }
-        : {}),
-      tags: ['razorpay', pending.paymentMode === 'ppcod' ? 'ppcod' : 'prepaid'],
-    };
-
-    const draft = await adminGraphql(DRAFT_CREATE, { input: draftInput });
-
-    let draftErrors = draft?.draftOrderCreate?.userErrors;
+    let draft = await checkoutDraft.saveDraft(adminGraphql, draftInput, openDraftId);
     // An address Shopify will not accept (a zip it dislikes, a province code it does not recognise)
     // must not cost a customer an order they have already paid for. Retry once without the
     // addresses: an order in the admin with a note beats a 502 and a support ticket.
-    if (draftErrors?.length && (shipTo || billTo)) {
-      request.log.error({ draftErrors }, 'draft rejected the addresses, retrying without them');
-      const bare = await adminGraphql(DRAFT_CREATE, {
-        input: { ...draftInput, shippingAddress: undefined, billingAddress: undefined },
-      }).catch(() => null);
-      if (bare?.draftOrderCreate?.draftOrder?.id) {
-        draft.draftOrderCreate = bare.draftOrderCreate;
-        draftErrors = null;
-      }
+    if (draft.userErrors.length && (shipTo || billTo)) {
+      request.log.error({ draftErrors: draft.userErrors }, 'draft rejected the addresses, retrying without them');
+      const bare = await checkoutDraft
+        .saveDraft(adminGraphql, { ...draftInput, shippingAddress: undefined, billingAddress: undefined })
+        .catch(() => null);
+      if (bare?.id) draft = bare;
     }
     // Same reasoning one rung further down: if it is the shipping line Shopify objects to, the order
     // still has to exist. It goes in short by the unloading charge, which the 'Unloading charge'
-    // attribute above still records, and the log says so loudly.
-    if (draftErrors?.length && draftInput.shippingLine) {
-      request.log.error({ draftErrors }, 'draft rejected the unloading line, retrying without it');
-      const noCarry = await adminGraphql(DRAFT_CREATE, {
-        input: { ...draftInput, shippingAddress: undefined, billingAddress: undefined, shippingLine: undefined },
-      }).catch(() => null);
-      if (noCarry?.draftOrderCreate?.draftOrder?.id) {
+    // attribute still records, and the log says so loudly.
+    if (draft.userErrors.length && draftInput.shippingLine) {
+      request.log.error({ draftErrors: draft.userErrors }, 'draft rejected the unloading line, retrying without it');
+      const noCarry = await checkoutDraft
+        .saveDraft(adminGraphql, {
+          ...draftInput,
+          shippingAddress: undefined,
+          billingAddress: undefined,
+          shippingLine: undefined,
+        })
+        .catch(() => null);
+      if (noCarry?.id) {
         request.log.error(
           { razorpayPaymentId, unloading: pending.unloading?.amount },
           'ORDER IS SHORT THE UNLOADING CHARGE — collected by Razorpay, not on the Shopify order',
         );
-        draft.draftOrderCreate = noCarry.draftOrderCreate;
-        draftErrors = null;
+        draft = noCarry;
       }
     }
-    if (draftErrors?.length || !draft?.draftOrderCreate?.draftOrder?.id) {
-      request.log.error({ draftErrors }, 'draft order creation failed after payment');
+    if (draft.userErrors.length || !draft.id) {
+      request.log.error({ draftErrors: draft.userErrors }, 'draft order creation failed after payment');
       return reply.code(502).send({
         error: 'Payment received, but the order could not be created. We will contact you.',
       });
@@ -457,7 +429,7 @@ module.exports = async function paymentRoutes(fastify) {
            userErrors { field message }
          }
        }`,
-      { id: draft.draftOrderCreate.draftOrder.id, pending: pending.paymentMode === 'ppcod' },
+      { id: draft.id, pending: pending.paymentMode === 'ppcod' },
     );
 
     const order = completed?.draftOrderComplete?.draftOrder?.order;
@@ -480,6 +452,15 @@ module.exports = async function paymentRoutes(fastify) {
       cartId: pending.cartId,
       lineIds: cart.lines.nodes.map((line) => line.id),
     }).catch((err) => request.log.error({ err: err.message }, 'order placed but cart not emptied'));
+
+    // The abandoned-checkout traces are over: this customer paid. If the order came from a NEW draft
+    // (the open one was refused, deleted or completed elsewhere), the open one would otherwise sit in
+    // Drafts looking abandoned. All best-effort -- the order exists either way.
+    if (openDraftId && openDraftId !== draft.id) await checkoutDraft.deleteDraft(adminGraphql, openDraftId);
+    await checkoutDraft.untagCustomer(adminGraphql, request.customer.id);
+    await checkoutDrafts()
+      .deleteOne({ customerId: request.customer.id, cartId: pending.cartId })
+      .catch(() => null);
 
     // 6. Record it. The unique index on razorpayPaymentId is what makes step 2 reliable.
     await orders()
