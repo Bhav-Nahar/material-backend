@@ -31,6 +31,10 @@ const REQUIRED_ENV = [
   // in, so here it is required rather than a warning. MSG91 is not, while routes/auth-sms.js is off.
   'RESEND_API_KEY',
   'OTP_PROOF_SECRET',
+  // Without it the per-customer Shopify password cannot be stored, so EVERY login resets it -- and a
+  // password reset ends every other session: signing in on a phone signs you out on the laptop
+  // (lib/customerPassword.js). Nothing fails loudly, which is why it is listed here.
+  'CUSTOMER_PASSWORD_KEY',
 ];
 
 const GUEST_WISHLIST_DAYS = 180;

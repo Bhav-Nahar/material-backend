@@ -81,6 +81,9 @@ const REQUIRED_ENV = [
   // RESEND_API_KEY: not listed either -- without it, local dev logs the code instead of emailing it,
   // and production refuses to send (lib/emailOtp.js).
   'OTP_PROOF_SECRET',
+  // Without it every login resets the customer's Shopify password, which signs them out everywhere
+  // else (lib/customerPassword.js).
+  'CUSTOMER_PASSWORD_KEY',
   'MONGODB_URI',
   'MONGODB_DB',
 ];
