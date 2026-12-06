@@ -30,7 +30,32 @@ const THIRTY_DAYS = 30 * 24 * 60 * 60;
 const SAME_SITE = process.env.COOKIE_SAMESITE || 'lax';
 const COOKIE_SECURE = process.env.NODE_ENV === 'production' || SAME_SITE === 'none';
 
-function sendSession(reply, { customer, token, status, prize = null }) {
+// Waits between session attempts right after an account is created. Short: the customer is watching a
+// spinner, and past ~4s a login step is the better answer than a longer wait.
+const SESSION_RETRY_MS = [600, 1400];
+
+// Runs `fn`, retrying after each delay in `delays` until it succeeds; rethrows the last error.
+async function withRetries(fn, delays, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), onError = () => {}) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      onError(err, i + 1);
+      if (i >= delays.length) throw err;
+      await sleep(delays[i]);
+    }
+  }
+}
+
+// Async: fills in the name and phone from the Storefront profile, because the Admin lookups can only
+// return an id (lib/customer.js, CUSTOMER_FIELDS). Values we already hold win over blanks.
+async function sendSession(reply, { customer, token, status, prize = null }) {
+  const me = await customers.profile(token.accessToken);
+  if (me) {
+    customer = Object.fromEntries(
+      Object.entries({ ...me, ...customer }).map(([k, v]) => [k, v || me[k] || v]),
+    );
+  }
   reply.setCookie('customerAccessToken', token.accessToken, {
     httpOnly: true,
     path: '/',
@@ -153,7 +178,6 @@ module.exports = async function authRoutes(fastify) {
     // {"password":["is too long"]}. Letting that reach the browser gives the customer a raw status
     // code and an empty object, which is exactly what happened the first time this ran for real.
     let customer;
-    let token;
     try {
       customer = await customers.create({
         firstName,
@@ -169,7 +193,6 @@ module.exports = async function authRoutes(fastify) {
         db: fastify.mongo.db,
       });
       if (!customer) throw new Error('Shopify returned no customer');
-      token = await customers.issueAccessToken(customer, fastify.mongo.db);
     } catch (err) {
       request.log.error({ err: err.message, body: err.body }, 'register failed');
       // Shopify's field messages are written for merchants, not shoppers, so only the one a customer
@@ -181,12 +204,38 @@ module.exports = async function authRoutes(fastify) {
           : 'Could not create your account. Please try again.',
       });
     }
-    return sendSession(reply, {
-      customer,
-      token,
-      status: 'REGISTER_SUCCESS',
-      prize: prize ? { id: prize.id, label: prize.label, code: prize.code } : null,
-    });
+
+    const prizeOut = prize ? { id: prize.id, label: prize.label, code: prize.code } : null;
+
+    // THE ACCOUNT EXISTS from here on, so nothing below may answer "could not create your account".
+    // It used to share the try above, and a session failure after a successful create told the
+    // customer to try again -- they did, were logged in as an EXISTING customer, and never saw the
+    // prize already saved on their account (user, 2026-12-06).
+    //
+    // The session is retried in case of a transient Shopify failure, and every failed attempt is
+    // logged. (The failure that prompted this was a null email -- see CUSTOMER_FIELDS in
+    // lib/customer.js -- which no retry fixes.) If it still fails, the customer gets their prize
+    // anyway and is asked to log in -- one more emailed code, nothing lost.
+    let token;
+    try {
+      token = await withRetries(
+        () => customers.issueAccessToken(customer, fastify.mongo.db),
+        SESSION_RETRY_MS,
+        undefined,
+        // Every failed attempt is logged, not just the last: if a retry succeeds, this line is the
+        // only evidence the first one failed, and what Shopify said when it did.
+        (err, attempt) =>
+          request.log.warn({ err: err.message, body: err.body, customer: customer.id, attempt }, 'register: session attempt failed'),
+      );
+    } catch (err) {
+      request.log.error({ err: err.message, body: err.body, customer: customer.id }, 'register: account created, session failed');
+      return reply.send({
+        status: 'REGISTERED_LOGIN_REQUIRED',
+        user: customers.publicShape(customer),
+        ...(prizeOut ? { prize: prizeOut } : {}),
+      });
+    }
+    return sendSession(reply, { customer, token, status: 'REGISTER_SUCCESS', prize: prizeOut });
   });
 
   // The wheel's face. Segment order and labels only, never the odds.
@@ -199,3 +248,5 @@ module.exports = async function authRoutes(fastify) {
     return reply.send({ status: 'LOGGED_OUT' });
   });
 };
+
+module.exports.withRetries = withRetries;
