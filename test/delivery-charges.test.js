@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { unloadingCharge, RATES } = require('../lib/deliveryCharges');
+const { unloadingCharge, RATES, FREE_DOORSTEP_CODES } = require('../lib/deliveryCharges');
 
 test('ground floor service is free', () => {
   const q = unloadingCharge({ option: 'ground', weightKg: 900, floor: 4, liftAvailable: false });
@@ -59,4 +59,24 @@ test('the frontend quote table matches this one', () => {
       `${name} differs: frontend quotes ${match[1]}, the server bills ${value}`,
     );
   }
+});
+
+test('a volume code makes the doorstep carry free, only once Shopify accepts it', () => {
+  const job = { option: 'doorstep', weightKg: 900, floor: 4, liftAvailable: false };
+  const free = unloadingCharge({ ...job, coupon: { code: 'texture10', applicable: true } });
+  assert.equal(free.amount, 0);
+  assert.equal(free.needsConfirmation, false);
+  assert.equal(unloadingCharge({ ...job, coupon: { code: 'TEXTURE10', applicable: false } }).amount, 4320);
+  assert.equal(unloadingCharge({ ...job, coupon: { code: 'MATERIAL250', applicable: true } }).amount, 4320);
+});
+
+test('the frontend quotes the same free-doorstep codes this module bills', () => {
+  const frontend = fs.readFileSync(
+    path.join(__dirname, '../../material-frontend/src/lib/delivery-charges.js'),
+    'utf8',
+  );
+  const match = frontend.match(/FREE_DOORSTEP_CODES\s*=\s*\[([^\]]*)\]/);
+  assert.ok(match, 'FREE_DOORSTEP_CODES is missing from the frontend copy');
+  const quoted = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(quoted, FREE_DOORSTEP_CODES);
 });

@@ -175,6 +175,8 @@ module.exports = async function paymentRoutes(fastify) {
       weightKg: cartWeightKg(cart),
       floor: access.floor,
       liftAvailable: access.liftAvailable,
+      // Shopify's own verdict on the code, from the cart just read -- never the browser's word.
+      coupon: cart.discountCodes?.[0],
     });
 
     // Shopify's own total, after any discount code it has accepted, plus the carry.
