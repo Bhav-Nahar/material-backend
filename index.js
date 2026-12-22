@@ -70,6 +70,7 @@ fastify.register(require('./routes/wishlist'), { prefix: '/api/wishlist' });
 fastify.register(require('./routes/cart'), { prefix: '/api/cart' });
 fastify.register(require('./routes/customer'), { prefix: '/api/customer' });
 fastify.register(require('./routes/payment'), { prefix: '/api/payment' });
+fastify.register(require('./routes/feeds'), { prefix: '/feeds' });
 
 // Fail at boot, not on the first customer's login attempt.
 const REQUIRED_ENV = [
