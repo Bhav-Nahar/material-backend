@@ -31,7 +31,9 @@
     "CORS_ORIGINS": "https://texturehouse.in,https://www.texturehouse.in,https://texture-house-frontend.bhav-nahar.workers.dev,http://localhost:3000",
     // texturehouse.in and api.texturehouse.in are the same site, so the login cookie is Lax. The
     // workers.dev copy of the frontend is cross-site to this API and cannot log in any more.
-    "COOKIE_SAMESITE": "lax"
+    "COOKIE_SAMESITE": "lax",
+    // The storefront, for product links in the Google Merchant feed (lib/googleFeed.js).
+    "SITE_URL": "https://texturehouse.in"
   },
 
   // api.texturehouse.in, created and kept by deploys (DNS record and certificate included).

@@ -21,6 +21,7 @@ import wishlistRoutes from './routes/wishlist.js';
 import cartRoutes from './routes/cart.js';
 import customerRoutes from './routes/customer.js';
 import paymentRoutes from './routes/payment.js';
+import feedRoutes from './routes/feeds.js';
 import d1 from './lib/d1Collections.js';
 import emailOtp from './lib/emailOtp.js';
 
@@ -229,6 +230,7 @@ function boot(env) {
     await top.register(cartRoutes, { prefix: '/api/cart' });
     await top.register(customerRoutes, { prefix: '/api/customer' });
     await top.register(paymentRoutes, { prefix: '/api/payment' });
+    await top.register(feedRoutes, { prefix: '/feeds' });
 
     // Same warning index.js prints at boot, for the same reason: a backdoor nobody remembers.
     if (emailOtp.testOtpEnabled()) {
