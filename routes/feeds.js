@@ -1,16 +1,23 @@
-// GET /feeds/google.xml -- the product feed Google Merchant Center fetches once a day.
-// Public on purpose: it lists what the website already shows to anyone. See lib/googleFeed.js.
+// The product feeds ad platforms fetch on a schedule:
+//   GET /feeds/google.xml  Google Merchant Center   lib/googleFeed.js
+//   GET /feeds/meta.xml    Meta catalog             lib/metaFeed.js
+// Public on purpose: they list what the website already shows to anyone.
 const { buildFeed } = require('../lib/googleFeed');
+const { buildMetaFeed } = require('../lib/metaFeed');
 
 module.exports = async function feedRoutes(fastify) {
-  fastify.get('/google.xml', async (request, reply) => {
-    const { xml, count } = await buildFeed();
-    request.log.info({ items: count }, 'google feed built');
-    reply
-      .header('Content-Type', 'application/xml; charset=utf-8')
-      // For browsers and proxies. Cloudflare does not cache a Worker's own response, so each fetch
-      // reads the catalogue from Shopify again -- fine for one Google fetch a day.
-      .header('Cache-Control', 'public, max-age=3600');
-    return reply.send(xml);
-  });
+  const serve = (path, name, build) =>
+    fastify.get(path, async (request, reply) => {
+      const { xml, count } = await build();
+      request.log.info({ items: count }, `${name} feed built`);
+      reply
+        .header('Content-Type', 'application/xml; charset=utf-8')
+        // For browsers and proxies. Cloudflare does not cache a Worker's own response, so each fetch
+        // reads the catalogue from Shopify again -- fine for a few fetches a day.
+        .header('Cache-Control', 'public, max-age=3600');
+      return reply.send(xml);
+    });
+
+  serve('/google.xml', 'google', buildFeed);
+  serve('/meta.xml', 'meta', buildMetaFeed);
 };
